@@ -935,3 +935,44 @@ def test_options_nowhere_to_be_found_is_not_a_failure():
 
     assert asr_options(Pipeline()) == {}
     say_asr_options(Pipeline())  # не падает
+
+
+class MaxRetryError(Exception):
+    """Тёзка ошибки urllib3: узнаём её по имени."""
+
+
+class LocalEntryNotFoundError(Exception):
+    """Тёзка ошибки huggingface_hub."""
+
+
+def _align_fails_with(cause):
+    class NoHub(FakeBackend):
+        def align(self, segments, **kwargs):
+            # Как whisperx: сетевую ошибку ловит и бросает свою.
+            try:
+                raise cause
+            except Exception:
+                raise ValueError("align_model could not be found")
+
+    return NoHub()
+
+
+@pytest.mark.parametrize("cause, expected", [
+    (MaxRetryError("[SSL: CERTIFICATE_VERIFY_FAILED] self-signed"), "сертификат"),
+    (MaxRetryError("timed out"), "нет связи"),
+    (LocalEntryNotFoundError("no file"), "нет на диске"),
+])
+def test_hub_failure_is_told_in_short(audio, with_token, tmp_path, cause, expected):
+    with pytest.raises(RecognitionError, match=expected) as caught:
+        recognize(audio, Settings(device="cpu"), backend=_align_fails_with(cause),
+                  cache_dir=tmp_path / "cache")
+    text = str(caught.value)
+    assert "offline_models" in text
+    assert "без «считать заново»" in text
+    assert "\n" not in text and len(text) < 350
+
+
+def test_other_failures_are_not_blamed_on_the_hub(audio, with_token):
+    with pytest.raises(ValueError, match="could not be found"):
+        recognize(audio, Settings(device="cpu"),
+                  backend=_align_fails_with(KeyError("start")))

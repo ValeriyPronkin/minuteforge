@@ -122,6 +122,58 @@ def is_out_of_memory(error: BaseException) -> bool:
     ).__name__ == "OutOfMemoryError"
 
 
+#: Как называются сетевые ошибки у requests, urllib3, httpx и huggingface_hub.
+#: По именам, а не по типам: самих библиотек на маке нет, а от версии к версии
+#: они меняются местами.
+_NETWORK_ERRORS = {
+    "MaxRetryError", "NewConnectionError", "NameResolutionError", "SSLError",
+    "SSLCertVerificationError", "ProxyError", "ConnectError", "ConnectTimeout",
+    "ReadTimeout",
+}
+
+#: Так hub отвечает, когда файла на диске нет, а в сеть ему нельзя.
+_NOT_ON_DISK = {"LocalEntryNotFoundError", "OfflineModeIsEnabled"}
+
+
+def explain_hub_failure(error: BaseException, *, saved: bool = False) -> str | None:
+    """Короткое объяснение, если модель не удалось взять с HuggingFace.
+
+    Причина лежит в глубине: whisperx и transformers ловят сетевую ошибку и
+    бросают свою, поэтому просматривается вся цепочка. Не про сеть — ``None``.
+
+    :param saved: сохранены ли предыдущие шаги — тогда их не надо считать снова.
+    """
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and current not in chain:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+
+    names = {type(item).__name__ for item in chain}
+    certificate = any("CERTIFICATE_VERIFY_FAILED" in str(item) for item in chain)
+    if certificate:
+        what = "HuggingFace недоступен: сертификат подменён (антивирус или прокси)."
+    elif names & _NETWORK_ERRORS:
+        what = "HuggingFace недоступен: нет связи."
+    elif names & _NOT_ON_DISK:
+        what = "Модели нет на диске, а скачать её не удалось."
+    else:
+        return None
+
+    if certificate or names & _NETWORK_ERRORS:
+        advice = (
+            "Если модели уже скачаны, поставьте offline_models: true в "
+            "config.yaml и полностью перезапустите программу."
+        )
+    else:
+        advice = (
+            "Скачайте её один раз с доступом к huggingface.co "
+            "(offline_models: false) или перенесите кэш моделей с другой машины."
+        )
+    again = " Запускайте без «считать заново»: готовые шаги сохранены." if saved else ""
+    return f"{what} {advice}{again}"
+
+
 #: Сколько времени занимает каждый шаг — доли от общего, по наблюдениям.
 #: Точность тут недостижима: она зависит от записи, модели и видеокарты.
 #: Но даже грубая шкала честнее крутилки, по которой не понять, идёт работа
@@ -689,7 +741,17 @@ def _step(
             reused = True
 
     if value is None:
-        value = work()
+        try:
+            value = work()
+        except RecognitionError:
+            raise
+        except Exception as exc:
+            reason = explain_hub_failure(
+                exc, saved=cache is not None and key != "transcribe"
+            )
+            if reason is None:
+                raise
+            raise RecognitionError(f"{title}: не вышло. {reason}") from exc
         if cache is not None:
             (cache / name).write_text(
                 json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding="utf-8"

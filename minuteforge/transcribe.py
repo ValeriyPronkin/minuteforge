@@ -1199,8 +1199,12 @@ class _WhisperX:  # pragma: no cover — требует моделей и вид
         self, audio: str, aligned: dict, *, token: str, speakers: int | None, device: str
     ) -> dict:
         import whisperx
+        # Явно, а не через whisperx.diarize: сам whisperx подмодули не грузит.
+        # Он появлялся попутно с распознаванием, и когда расшифровка бралась
+        # с диска, шаг падал с AttributeError.
+        from whisperx.diarize import DiarizationPipeline
 
-        pipeline = whisperx.diarize.DiarizationPipeline(use_auth_token=token, device=device)
+        pipeline = DiarizationPipeline(use_auth_token=token, device=device)
         sound = whisperx.load_audio(audio)
         extra, output = progress_kwargs(pipeline.__call__, self.on_progress)
         try:

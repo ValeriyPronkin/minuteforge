@@ -976,3 +976,37 @@ def test_other_failures_are_not_blamed_on_the_hub(audio, with_token):
     with pytest.raises(ValueError, match="could not be found"):
         recognize(audio, Settings(device="cpu"),
                   backend=_align_fails_with(KeyError("start")))
+
+
+def test_diarization_works_when_transcription_came_from_cache(tmp_path, monkeypatch):
+    """Подмодуль diarize грузим сами: без распознавания его никто не загрузит."""
+    import sys
+
+    from minuteforge.transcribe import _WhisperX
+
+    package = tmp_path / "whisperx"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "def load_audio(path):\n    return path\n"
+        "def assign_word_speakers(diarized, aligned):\n"
+        "    return {'segments': diarized}\n",
+        encoding="utf-8",
+    )
+    (package / "diarize.py").write_text(
+        "class DiarizationPipeline:\n"
+        "    def __init__(self, use_auth_token=None, device=None):\n        pass\n"
+        "    def __call__(self, audio, min_speakers=None, max_speakers=None):\n"
+        "        return ['SPEAKER_00']\n",
+        encoding="utf-8",
+    )
+    for name in [n for n in sys.modules if n.split(".")[0] == "whisperx"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        found = _WhisperX().diarize(
+            "a.wav", {"segments": []}, token="t", speakers=None, device="cpu"
+        )
+    finally:
+        for name in ("whisperx", "whisperx.diarize"):
+            sys.modules.pop(name, None)
+    assert found == {"segments": ["SPEAKER_00"]}
